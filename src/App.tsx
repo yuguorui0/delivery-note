@@ -4,7 +4,7 @@ import DeliveryNotePage from "@/pages/DeliveryNotePage";
 function App() {
   return (
     <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, "")}>
-      <Switch>
+      <Switch location={window.location.protocol === "file:" ? "/" : undefined}>
         <Route path="/" component={DeliveryNotePage} />
         <Route path="*">
           <div className="min-h-screen flex items-center justify-center">

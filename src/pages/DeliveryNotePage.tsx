@@ -1,6 +1,8 @@
 import { ChangeEvent, useMemo, useState } from "react";
 import { FileSpreadsheet, FolderOpen, Plus, Printer, RotateCcw, Save, Trash2, Upload, WandSparkles } from "lucide-react";
-import * as XLSX from "xlsx";
+import { readPL, labels, type DeliveryItem } from "../lib/packing";
+import ImportPanel from "../components/ImportPanel";
+import template from "../template.xlsx?url&inline";
 import logo from "../logo_optimized.png?inline";
 import sigDefault from "../signatures/sig_default_optimized.jpg?inline";
 import sigHandwritten from "../signatures/sig_handwritten.png?inline";
@@ -12,15 +14,11 @@ const SIGNATURES = {
 
 const DRAFTS_KEY = "delivery-note-drafts-v1";
 
-type DeliveryItem = {
-  model: string;
-  description: string;
-  quantity: string;
-  serialNumber: string;
-  remarks: string;
-};
+const defaults = { title: 24, body: 14, table: 14, widths: [7,19,29,11,18,16] }
+type Layout = typeof defaults
 
 type DeliveryData = {
+  layout: Layout;
   projectName: string;
   projectCode: string;
   country: string;
@@ -38,6 +36,7 @@ type DeliveryData = {
 const emptyItem = (): DeliveryItem => ({ model: "", description: "", quantity: "", serialNumber: "", remarks: "" });
 
 const initialData: DeliveryData = {
+  layout: defaults,
   projectName: "",
   projectCode: "",
   country: "",
@@ -54,35 +53,6 @@ const initialData: DeliveryData = {
 
 const inputClass = "w-full rounded border border-[#cbd8e5] bg-white px-3 py-2.5 text-[15px] text-[#1a2e3d] outline-none transition focus:border-[#2B5F8B] focus:ring-2 focus:ring-[#2B5F8B]/10";
 const labelClass = "mb-1.5 block text-[13px] font-semibold uppercase tracking-wide text-[#536b80]";
-
-function normalizeHeader(value: unknown) {
-  return String(value ?? "").trim().toLowerCase().replace(/[\s_\-\/()（）]/g, "");
-}
-
-function findColumn(headers: string[], candidates: string[]) {
-  return headers.findIndex((header) => candidates.some((candidate) => header.includes(candidate)));
-}
-
-function rowsToItems(rows: unknown[][]): DeliveryItem[] {
-  if (!rows.length) return [];
-  const headers = rows[0].map(normalizeHeader);
-  const modelIndex = findColumn(headers, ["model", "型号", "partnumber", "itemnumber", "pn"]);
-  const descriptionIndex = findColumn(headers, ["description", "描述", "itemdescription", "品名", "name"]);
-  const quantityIndex = findColumn(headers, ["quantity", "qty", "数量", "amount"]);
-  const serialIndex = findColumn(headers, ["serialnumber", "serial", "sn", "序列号", "序号"]);
-  const remarksIndex = findColumn(headers, ["remark", "remarks", "备注", "note"]);
-  const hasHeader = [modelIndex, descriptionIndex, quantityIndex, serialIndex, remarksIndex].some((index) => index >= 0);
-  const dataRows = hasHeader ? rows.slice(1) : rows;
-  return dataRows
-    .filter((row) => row.some((cell) => String(cell ?? "").trim()))
-    .map((row) => ({
-      model: String(row[modelIndex >= 0 ? modelIndex : 0] ?? "").trim(),
-      description: String(row[descriptionIndex >= 0 ? descriptionIndex : 1] ?? "").trim(),
-      quantity: String(row[quantityIndex >= 0 ? quantityIndex : 2] ?? "").trim(),
-      serialNumber: String(row[serialIndex >= 0 ? serialIndex : 3] ?? "").trim(),
-      remarks: String(row[remarksIndex >= 0 ? remarksIndex : 4] ?? "").trim(),
-    }));
-}
 
 function formatArrivalDate(value: string) {
   if (!value) return "—";
@@ -104,6 +74,7 @@ function DeliveryNotePage() {
   const [data, setData] = useState<DeliveryData>(initialData);
   const [mode, setMode] = useState<"form" | "preview">("form");
   const [uploadNotice, setUploadNotice] = useState("支持 .xlsx / .xls / .csv / .tsv / .txt packing list");
+  const [pending, setPending] = useState<ReturnType<typeof readPL> | null>(null);
   const [drafts, setDrafts] = useState<SavedDraft[]>(loadDrafts);
   const [showDrafts, setShowDrafts] = useState(false);
 
@@ -134,35 +105,30 @@ function DeliveryNotePage() {
   async function handlePackingList(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file) return;
+    event.target.value = "";
+    setPending(null);
     try {
-      let rows: unknown[][];
-      if (/\.xlsx?$/i.test(file.name)) {
-        const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
-        const sheet = workbook.Sheets[workbook.SheetNames[0]];
-        rows = (sheet ? XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" }) : []) as unknown[][];
-      } else {
-        const text = await file.text();
-        const lines = text.split(/\r?\n/).filter((line) => line.trim());
-        const delimiter = lines[0]?.includes("\t") ? "\t" : ",";
-        rows = lines.map((line) => line.split(delimiter).map((cell) => cell.trim().replace(/^"|"$/g, "")));
-      }
-      const items = rowsToItems(rows);
-      if (!items.length) {
-        setUploadNotice("未识别到明细，请确认第一行是表头或手动添加条目");
-        return;
-      }
-      setData((current) => ({ ...current, items }));
-      setUploadNotice(`已识别 ${items.length} 行明细，可继续手动校对`);
-    } catch {
-      setUploadNotice("文件读取失败，请换用 Excel、CSV 或 TSV 文件");
-    } finally {
-      event.target.value = "";
+      const sheets = readPL(file.name, await file.arrayBuffer());
+      setPending(sheets);
+      setUploadNotice(file.name + " · 请核对后导入，当前明细尚未更改");
+    } catch (error) {
+      setUploadNotice("读取失败，请检查文件或使用模板。" + (error instanceof Error ? error.message : ""));
     }
+  }
+
+  function importItems(items: DeliveryItem[], append: boolean) {
+    setData(current => ({
+      ...current,
+      items: append ? [...current.items.filter(row=>Object.values(row).some(Boolean)),...items] : items,
+      showSerialNumbers: current.showSerialNumbers || items.some(row=>row.serialNumber),
+    }));
+    setPending(null);
+    setUploadNotice("已导入 " + items.length + " 行明细，可继续手动校对");
   }
 
   function reset() {
     if (window.confirm("确认清空当前到货签收单？")) {
-      setData({ ...initialData, arrivalDate: new Date().toISOString().slice(0, 10) });
+      setPending(null); setData({ ...initialData, arrivalDate: new Date().toISOString().slice(0, 10) });
       setUploadNotice("支持 .xlsx / .xls / .csv / .tsv / .txt packing list");
       setMode("form");
     }
@@ -180,7 +146,7 @@ function DeliveryNotePage() {
   }
 
   function loadDraft(draft: SavedDraft) {
-    setData({ ...initialData, ...draft.data });
+    setPending(null); setData({ ...initialData, ...draft.data });
     setMode("form");
     setShowDrafts(false);
     setUploadNotice(`已加载草稿：${draft.name}`);
@@ -263,7 +229,7 @@ function DeliveryNotePage() {
               <div className="mb-5 flex items-start justify-between gap-3 border-b border-[#e0e8ef] pb-3">
                 <div>
                   <h2 className="text-sm font-bold uppercase tracking-wider text-[#2B5F8B]">到货明细 / Delivery Items</h2>
-                  <p className="mt-1 text-xs text-[#7890a4]">型号、描述、数量、序列号为核心识别字段</p>
+                  <p className="mt-1 text-xs text-[#7890a4]"><a href={template} download="PL模板.xlsx" className="font-semibold text-[#2B5F8B] underline underline-offset-4">下载 PL 模板（Excel）</a> · 填写后上传</p>
                 </div>
                 <label className="inline-flex cursor-pointer items-center gap-2 rounded border border-[#b8ccdd] bg-[#f4f8fb] px-3 py-2 text-sm font-medium text-[#2B5F8B] hover:bg-[#eaf2f8]">
                   <Upload size={16} /> 上传 Packing List
@@ -271,6 +237,7 @@ function DeliveryNotePage() {
                 </label>
               </div>
               <div className="mb-4 flex items-center gap-2 rounded border border-dashed border-[#b8ccdd] bg-[#f7fafc] px-3 py-2 text-xs text-[#59738a]"><WandSparkles size={15} className="text-[#2B5F8B]" />{uploadNotice}</div>
+              {pending && <ImportPanel key={uploadNotice} sheets={pending} apply={importItems} cancel={()=>{setPending(null); setUploadNotice("已取消，明细未更改")}} />}
               <div className="space-y-3">
                 {data.items.map((item, index) => (
                   <div key={index} className="rounded border border-[#e0e8ef] bg-[#fbfdff] p-3">
@@ -297,7 +264,7 @@ function DeliveryNotePage() {
           </div>
         </section>
       ) : (
-        <Preview data={data} onBack={() => setMode("form")} />
+        <Preview data={data} change={layout=>setField("layout",layout)} onBack={() => setMode("form")} />
       )}
     </main>
   );
@@ -307,18 +274,38 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   return <div><label className={labelClass}>{label}</label>{children}</div>;
 }
 
-function Preview({ data, onBack }: { data: DeliveryData; onBack: () => void }) {
+function Preview({ data, change, onBack }: { data: DeliveryData; change:(layout:Layout)=>void; onBack: () => void }) {
+  const layout=data.layout;
+  const columns=["序号",...labels].map((label,i)=>({label,i,width:layout.widths[i]}))
+    .filter(c=>c.i!==4 || data.showSerialNumbers);
+  const total=columns.reduce((sum,c)=>sum+c.width,0);
+  const sizes = [["title","标题",18,32],["body","正文",10,20],["table","明细表",9,20]] as const;
   return (
     <section className="print-shell px-5 py-8">
       <div className="no-print mx-auto mb-4 flex max-w-[900px] justify-between">
         <button onClick={onBack} className="rounded border border-[#b8ccdd] bg-white px-4 py-2 text-sm text-[#2B5F8B]">← 返回修改</button>
         <button onClick={() => window.print()} className="rounded bg-[#2B5F8B] px-4 py-2 text-sm font-semibold text-white"><Printer size={15} className="mr-1 inline" />打印 / 保存 PDF</button>
       </div>
-      <article className="print-page mx-auto min-h-[1120px] max-w-[900px] border border-[#d7e1ea] bg-white px-10 py-9 shadow-lg">
-        <div className="relative flex items-center justify-center border-b-2 border-[#2B5F8B] pb-5">
-          <img src={logo} alt="Enrigin" className="absolute left-0 h-12 w-auto" />
-          <div className="text-center text-2xl font-extrabold tracking-[0.12em] text-[#1d425f]">DELIVERY NOTE</div>
-          <div className="absolute right-0 text-right text-sm text-[#536b80]"><div>Project Code / 项目编号</div><strong className="text-base text-[#1a2e3d]">{data.projectCode || "—"}</strong></div>
+      <details open className="no-print mx-auto mb-4 max-w-[900px] rounded-lg border border-[#d8e2ec] bg-white p-4 text-sm text-[#2B5F8B]">
+        <summary className="cursor-pointer font-semibold">字号与列宽</summary>
+        <div className="my-3 grid gap-4 sm:grid-cols-3">
+          {sizes.map(([key,label,min,max])=><label key={key}>{label} · {layout[key]} px
+            <input className="block w-full accent-[#2B5F8B]" type="range" min={min} max={max} value={layout[key]} onChange={e=>change({...layout,[key]:+e.target.value})}/>
+          </label>)}
+        </div>
+        <div className="grid grid-cols-3 gap-4 border-t pt-3 sm:flex">
+          {columns.map(({i,label,width})=><label className="min-w-0 flex-1" key={i}>{label} · {(width/total*100).toFixed(1)}%
+            <input className="block w-full accent-[#2B5F8B]" type="range" min={i===0?5:8} max={i===0?18:60} value={width}
+              onChange={e=>change({...layout,widths:layout.widths.map((w,j)=>i===j?+e.target.value:w)})}/>
+          </label>)}
+        </div>
+        <div className="mt-3 flex justify-between text-xs"><span className="text-slate-500">其他列按比例调整，打印和保存草稿时保留设置。</span><button onClick={()=>change(defaults)}>恢复默认排版</button></div>
+      </details>
+      <article style={{fontSize:layout.body}} className="delivery print-page mx-auto min-h-[1120px] max-w-[900px] border border-[#d7e1ea] bg-white px-10 py-9 shadow-lg">
+        <div className="grid grid-cols-[1fr_auto_1fr] gap-2 items-center border-b-2 border-[#2B5F8B] pb-5">
+          <img src={logo} alt="Enrigin" className="h-12 max-w-full object-contain" />
+          <div style={{fontSize:layout.title}} className="text-center font-extrabold tracking-[0.12em] text-[#1d425f]">DELIVERY NOTE</div>
+          <div className="text-right text-sm text-[#536b80]"><div>Project Code / 项目编号</div><strong className="text-base text-[#1a2e3d]">{data.projectCode || "—"}</strong></div>
         </div>
         <div className="mt-6 grid grid-cols-2 gap-x-8 gap-y-3 text-sm">
           <Info label="Project Name / 项目名称" value={data.projectName} /><Info label="Arrival Date / 到货日期" value={formatArrivalDate(data.arrivalDate)} />
@@ -326,9 +313,9 @@ function Preview({ data, onBack }: { data: DeliveryData; onBack: () => void }) {
           <Info label="Delivery Address / 地址" value={data.address} wide />
           {data.showPoContract && <Info label="PO / Contract No. / PO或合同号" value={data.poContract || "—"} wide />}
         </div>
-        <div className="mt-7"><div className="mb-2 text-sm font-bold uppercase tracking-wider text-[#2B5F8B]">Item Details / 到货明细</div><table className="w-full border-collapse text-sm"><thead><tr className="bg-[#edf3f9] text-left text-[#284c68]"><th className="border border-[#c8d9e8] px-3 py-2">No.</th><th className="border border-[#c8d9e8] px-3 py-2">Model / 型号</th><th className="border border-[#c8d9e8] px-3 py-2">Description / 描述</th><th className="border border-[#c8d9e8] px-3 py-2">Qty / 数量</th>{data.showSerialNumbers && <th className="border border-[#c8d9e8] px-3 py-2">Serial No. / 序列号</th>}<th className="border border-[#c8d9e8] px-3 py-2">Remarks / 备注</th></tr></thead><tbody>{data.items.map((item, index) => <tr key={index}><td className="border border-[#c8d9e8] px-3 py-2 text-center">{index + 1}</td><td className="border border-[#c8d9e8] px-3 py-2">{item.model || "—"}</td><td className="border border-[#c8d9e8] px-3 py-2">{item.description || "—"}</td><td className="border border-[#c8d9e8] px-3 py-2 text-center">{item.quantity || "—"}</td>{data.showSerialNumbers && <td className="border border-[#c8d9e8] px-3 py-2">{item.serialNumber || "—"}</td>}<td className="border border-[#c8d9e8] px-3 py-2">{item.remarks || "—"}</td></tr>)}</tbody></table></div>
+        <div className="mt-7"><div className="mb-2 text-sm font-bold uppercase tracking-wider text-[#2B5F8B]">Item Details / 到货明细</div><table style={{fontSize:layout.table}} className="w-full table-fixed border-collapse"><colgroup>{columns.map(c=><col key={c.i} style={{width:c.width/total*100+"%"}}/>)}</colgroup><thead><tr className="bg-[#edf3f9] text-left text-[#284c68]"><th className="border border-[#c8d9e8] px-3 py-2">No.</th><th className="border border-[#c8d9e8] px-3 py-2">Model / 型号</th><th className="border border-[#c8d9e8] px-3 py-2">Description / 描述</th><th className="border border-[#c8d9e8] px-3 py-2">Qty / 数量</th>{data.showSerialNumbers && <th className="border border-[#c8d9e8] px-3 py-2">Serial No. / 序列号</th>}<th className="border border-[#c8d9e8] px-3 py-2">Remarks / 备注</th></tr></thead><tbody>{data.items.map((item, index) => <tr key={index}><td className="border border-[#c8d9e8] px-3 py-2 text-center">{index + 1}</td><td className="border border-[#c8d9e8] px-3 py-2">{item.model || "—"}</td><td className="border border-[#c8d9e8] px-3 py-2">{item.description || "—"}</td><td className="border border-[#c8d9e8] px-3 py-2 text-center">{item.quantity || "—"}</td>{data.showSerialNumbers && <td className="border border-[#c8d9e8] px-3 py-2">{item.serialNumber || "—"}</td>}<td className="border border-[#c8d9e8] px-3 py-2">{item.remarks || "—"}</td></tr>)}</tbody></table></div>
         {data.notes && <div className="mt-5 rounded border border-[#d8e2ec] bg-[#f8fbfd] p-3 text-sm"><strong>Notes / 备注：</strong>{data.notes}</div>}
-        <div className="mt-12 grid grid-cols-2 gap-12"><SignBox title="Delivered Above In Good Condition" sigSrc={data.deliveredSignature ? SIGNATURES[data.deliveredSignature as keyof typeof SIGNATURES]?.src : undefined} /><SignBox title="Received Above In Good Condition" /></div>
+        <div className="break-inside-avoid mt-12 grid grid-cols-2 gap-12"><SignBox title="Delivered Above In Good Condition" sigSrc={data.deliveredSignature ? SIGNATURES[data.deliveredSignature as keyof typeof SIGNATURES]?.src : undefined} /><SignBox title="Received Above In Good Condition" /></div>
         <div className="mt-10 border-t border-[#d8e2ec] pt-3 text-center text-xs text-[#8aa0b3]">ENRIGIN LIMITED 英源國際有限公司 · Delivery Note</div>
       </article>
     </section>

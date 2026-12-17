@@ -114,3 +114,14 @@
   border-bottom-color: #2B5F8B;
   background: rgba(43, 95, 139, 0.04);
 }
+
+.delivery { overflow-wrap: anywhere; }
+.delivery .text-sm { font-size: inherit; line-height: 1.4; }
+.delivery .text-xs { font-size: .86em; line-height: 1.4; }
+.delivery .text-base { font-size: 1.14em; }
+.delivery :is(th,td) { padding-inline: 0.35em; white-space: pre-wrap; }
+.delivery tr { break-inside: avoid; }
+@media screen {
+  .delivery { width: 210mm; max-width: none; }
+  .print-shell { overflow-x: auto; }
+}
